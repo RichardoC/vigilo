@@ -705,6 +705,79 @@ async def run_agent(agent_name: str, input: ActivityInput) -> dict[str, Any]:
 # Preflight validation
 # ---------------------------------------------------------------------------
 
+async def _preflight_cookie_check(input: ActivityInput) -> None:
+    """Validate the job's session-cookie credential against the target, so an expired
+    cookie fails the run now instead of every agent testing logged out.
+
+    The cookie value is a session secret: this check logs neither it nor exception
+    messages (which can quote it, e.g. httpx's ``Illegal header value b'...'``)."""
+    if not (input.web_url and (input.auth or {}).get("cookie")):
+        return
+    cookie_cfg = await _with_cookie_login(None, input, "whitebox/surveyor")
+    auth_cfg = (cookie_cfg or {}).get("authentication", {})
+    if auth_cfg.get("login_type") == "cookie" and auth_cfg.get("cookie_header"):
+        cookie_val = auth_cfg["cookie_header"]
+        try:
+            import httpx
+            _LOGIN_KW = ("/login", "/auth", "/sso", "/cas/", "/oauth", "signin")
+            # Skip TLS verification for self-signed certificates
+            # (matches existing preflight reachability check below)
+            async with httpx.AsyncClient(
+                timeout=30, verify=False, follow_redirects=False,
+            ) as client:
+                resp = await client.get(
+                    input.web_url, headers={"Cookie": cookie_val},
+                )
+            expired = False
+            status = resp.status_code
+            if status in (401, 403):
+                expired = True
+            elif status in (301, 302, 303, 307, 308):
+                loc = (resp.headers.get("location") or "").lower()
+                if any(kw in loc for kw in _LOGIN_KW):
+                    expired = True
+            if expired:
+                raise ApplicationError(
+                    "The job's session cookie has expired or is invalid. "
+                    "Log in again in the browser and update the cookie "
+                    "credential selected on the job.",
+                    type="ConfigurationError",
+                    non_retryable=True,
+                )
+            # 404 = auth filter accepted the cookie, route just doesn't
+            # exist. Typical when web_url is the bare host of an API
+            # with no `/` handler (e.g. Spring returns 404 JSON only
+            # AFTER the security filter passes — a bad cookie would
+            # have produced 401 before routing).
+            if status == 404:
+                logger.info(
+                    "Pre-supplied cookie validated (404 at %s: auth passed, no `/` handler)",
+                    input.web_url,
+                )
+            elif 500 <= status < 600:
+                logger.warning(
+                    "Pre-supplied cookie check inconclusive: target returned %d. "
+                    "Cookie state cannot be confirmed; continuing.",
+                    status,
+                )
+            else:
+                logger.info(
+                    "Pre-supplied cookie validated successfully (status %d)",
+                    status,
+                )
+        except ApplicationError:
+            raise
+        except Exception as exc:
+            # Only the exception type: its message may quote the header value.
+            hint = (
+                " (the cookie is not a valid HTTP header value)"
+                if type(exc).__name__ == "LocalProtocolError" else ""
+            )
+            logger.warning(
+                "Cookie validation skipped (non-fatal): %s%s", type(exc).__name__, hint,
+            )
+
+
 @activity.defn
 async def preflight_validation(input: ActivityInput) -> None:
     """Preflight checks before any agent execution.
@@ -854,67 +927,8 @@ async def preflight_validation(input: ActivityInput) -> None:
         except Exception as exc:
             logger.warning("Credential validation skipped: %s", exc)
 
-        # 2.7. Validate the job's session-cookie credential against the target, so an
-        # expired cookie fails the run now instead of every agent testing logged out.
-        if input.web_url and (input.auth or {}).get("cookie"):
-            cookie_cfg = await _with_cookie_login(None, input, "whitebox/surveyor")
-            auth_cfg = (cookie_cfg or {}).get("authentication", {})
-            if auth_cfg.get("login_type") == "cookie" and auth_cfg.get("cookie_header"):
-                cookie_val = auth_cfg["cookie_header"]
-                try:
-                    import httpx
-                    _LOGIN_KW = ("/login", "/auth", "/sso", "/cas/", "/oauth", "signin")
-                    # Skip TLS verification for self-signed certificates
-                    # (matches existing preflight reachability check below)
-                    async with httpx.AsyncClient(
-                        timeout=30, verify=False, follow_redirects=False,
-                    ) as client:
-                        resp = await client.get(
-                            input.web_url, headers={"Cookie": cookie_val},
-                        )
-                    expired = False
-                    status = resp.status_code
-                    if status in (401, 403):
-                        expired = True
-                    elif status in (301, 302, 303, 307, 308):
-                        loc = (resp.headers.get("location") or "").lower()
-                        if any(kw in loc for kw in _LOGIN_KW):
-                            expired = True
-                    if expired:
-                        raise ApplicationError(
-                            "The job's session cookie has expired or is invalid. "
-                            "Log in again in the browser and update the cookie "
-                            "credential selected on the job.",
-                            type="ConfigurationError",
-                            non_retryable=True,
-                        )
-                    # 404 = auth filter accepted the cookie, route just doesn't
-                    # exist. Typical when web_url is the bare host of an API
-                    # with no `/` handler (e.g. Spring returns 404 JSON only
-                    # AFTER the security filter passes — a bad cookie would
-                    # have produced 401 before routing).
-                    if status == 404:
-                        logger.info(
-                            "Pre-supplied cookie validated (404 at %s: auth passed, no `/` handler)",
-                            input.web_url,
-                        )
-                    elif 500 <= status < 600:
-                        logger.warning(
-                            "Pre-supplied cookie check inconclusive: target returned %d. "
-                            "Cookie state cannot be confirmed; continuing.",
-                            status,
-                        )
-                    else:
-                        logger.info(
-                            "Pre-supplied cookie validated successfully (status %d)",
-                            status,
-                        )
-                except ApplicationError:
-                    raise
-                except Exception as exc:
-                    logger.warning(
-                        "Cookie validation skipped (non-fatal): %s", exc,
-                    )
+        # 2.7. Validate the job's session-cookie credential against the target.
+        await _preflight_cookie_check(input)
 
         # 3. Check target URL reachability (skip when no URL provided)
         if input.web_url:
@@ -1450,6 +1464,80 @@ async def log_phase_transition(
             await audit.log_stage(phase, event)
     else:
         await audit.log_phase_complete(phase)
+
+
+# ---------------------------------------------------------------------------
+# Operator (analyst) directions — see src/temporal/operator_lane.py
+# ---------------------------------------------------------------------------
+
+@activity.defn
+async def record_operator_lead(input: ActivityInput, direction: dict[str, Any]) -> dict[str, Any]:
+    """Record an analyst's "investigate" direction as a priority-1 ledger lead.
+
+    The lead is marked ``source: "operator"`` so later stages and the report can
+    tell it apart. The analyst asked for this work explicitly, so the duplicate
+    guard (meant for parallel agents) must not swallow it: on a duplicate
+    rejection the lead is recorded again as distinct from every existing lead.
+    """
+    from src.pipeline.ledger import Ledger, LedgerError
+
+    ledger = Ledger.for_repo(input.repo_path)
+    guidance = str(direction.get("guidance") or "").strip()
+    rec: dict[str, Any] = {
+        "title": str(direction.get("title") or guidance or "Analyst request")[:200],
+        "hypothesis": str(direction.get("hypothesis") or guidance or "Requested by the analyst"),
+        "files": [str(x) for x in direction.get("files") or []],
+        "entry_points": [str(x) for x in direction.get("entry_points") or []],
+        "priority": 1,
+        "source": "operator",
+        "operator_direction": str(direction.get("id") or ""),
+    }
+    if guidance:
+        rec["analyst_request"] = guidance
+    try:
+        lead = await asyncio.to_thread(ledger.record, "lead", dict(rec), actor="operator")
+    except LedgerError:
+        existing = sorted(ledger.leads())
+        lead = await asyncio.to_thread(
+            ledger.record, "lead", {**rec, "distinct_from": existing}, actor="operator",
+        )
+    return {"lead_id": lead["id"]}
+
+
+@activity.defn
+async def log_operator_event(
+    input: ActivityInput, kind: str, direction_id: str, msg: str,
+    data: dict[str, Any] | None,
+) -> None:
+    """Write one ``operator.*`` event to the run's event log."""
+    from src.audit.events import EventLog
+    from src.audit.session import get_workspace_path
+
+    workspace = get_workspace_path(input.session_id, input.repo_path, input.output_path)
+    level = "error" if kind == "operator.failed" else (
+        "warn" if kind == "operator.rejected" else "info")
+    EventLog(workspace, input.session_id).operator(
+        kind, direction_id, msg, level=level, **(data or {}),
+    )
+
+
+@activity.defn
+async def read_operator_outcome(input: ActivityInput, lead_id: str) -> dict[str, Any]:
+    """How an operator lead ended: its ``lead-done`` outcome, the findings it
+    produced and which of those still have no verdict."""
+    from src.pipeline.ledger import Ledger
+
+    ledger = Ledger.for_repo(input.repo_path)
+    done = ledger.lead_status().get(lead_id)
+    if done is None:
+        return {"outcome": None, "finding_ids": [], "unproven": []}
+    finding_ids = [str(f) for f in done.get("finding_ids") or []]
+    verdicts = ledger.verdicts()
+    return {
+        "outcome": done.get("outcome"),
+        "finding_ids": finding_ids,
+        "unproven": [f for f in finding_ids if f not in verdicts],
+    }
 
 
 # ---------------------------------------------------------------------------

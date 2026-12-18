@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import os
 
+from src.webapi.engine.base import OPERATOR_SIGNAL, DirectionUnsupported
 from src.webapi.engine.common import (
     build_workflow_input,
     capture_source_info,
@@ -35,6 +36,12 @@ from src.webapi.models import (
 from src.webapi.settings import get_settings
 
 logger = logging.getLogger(__name__)
+
+
+async def _temporal_client():
+    from temporalio.client import Client  # lazy
+
+    return await Client.connect(get_settings().temporal_address)
 
 
 class DockerTemporalEngine:
@@ -81,10 +88,8 @@ class DockerTemporalEngine:
         if repo.source_type == "gitlab" and repo.default_credential_id:
             token = await self._resolve_token(repo.default_credential_id, repo)
         if repo.source_type == "upload":
-            from src.webapi.ingestion import upload_archive_path, upload_tree_dir
-            archive = upload_archive_path(settings.uploads_dir, str(repo.id))
-            tree = upload_tree_dir(settings.uploads_dir, str(repo.id))
-            upload_path = archive if os.path.isfile(archive) else tree
+            from src.webapi.ingestion import upload_source_path
+            upload_path = upload_source_path(settings.uploads_dir, str(repo.id))
         run.status = RUN_PREPARING
         prepare_repo(
             source_type=repo.source_type, repo_dir=repo_dir,
@@ -150,6 +155,13 @@ class DockerTemporalEngine:
             return await Client.connect(get_settings().temporal_address)
 
         await refresh_run(run, _client)
+
+    async def send_direction(self, run: Run, direction: dict) -> None:
+        """Signal an analyst direction to the run's workflow (its operator lane)."""
+        if not run.workflow_id:
+            raise DirectionUnsupported("the run has no workflow yet")
+        client = await _temporal_client()
+        await client.get_workflow_handle(run.workflow_id).signal(OPERATOR_SIGNAL, direction)
 
     async def cancel(self, run: Run) -> None:
         # Terminate the workflow, then stop the container. Both best-effort.

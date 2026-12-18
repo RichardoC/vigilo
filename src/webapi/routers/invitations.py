@@ -6,13 +6,15 @@ import logging
 import secrets
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi_users.password import PasswordHelper
+from fastapi_users import InvalidPasswordException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.webapi.auth.deps import require_admin
+from src.webapi.auth.users import UserManager, get_user_manager
 from src.webapi.db import get_async_session
 from src.webapi.mailer_provider import get_mailer
 from src.webapi.models import Invitation, User
@@ -22,6 +24,7 @@ from src.webapi.schemas import (
     AcceptInvite,
     InvitationCreate,
     InvitationCreated,
+    InvitationLink,
     InvitationRead,
 )
 from src.webapi.settings import get_settings
@@ -35,6 +38,10 @@ def _to_read(inv: Invitation) -> InvitationRead:
         id=inv.id, email=inv.email, role=inv.role,
         accepted=inv.accepted_at is not None, created_at=inv.created_at,
     )
+
+
+def _accept_url(inv: Invitation) -> str:
+    return f"{get_settings().ui_base_url or ''}/accept-invite?token={inv.token}"
 
 
 @router.post("/invitations", response_model=InvitationCreated,
@@ -57,8 +64,7 @@ async def create_invitation(
     await session.commit()
     await session.refresh(inv)
 
-    base = get_settings().ui_base_url or ""
-    link = f"{base}/accept-invite?token={inv.token}"
+    link = _accept_url(inv)
     body = (
         f"You've been invited to Vigilo as '{inv.role}'.\n\n"
         f"Set your password here: {link}\n"
@@ -95,6 +101,21 @@ async def list_invitations(
     return [_to_read(i) for i in rows]
 
 
+@router.get("/invitations/{invitation_id}/link", response_model=InvitationLink)
+async def invitation_link(
+    invitation_id: uuid.UUID,
+    _: User = Depends(require_admin),
+    session: AsyncSession = Depends(get_async_session),
+) -> InvitationLink:
+    """The accept link of a pending invitation, so an admin can hand it over directly
+    when the email did not arrive (or SMTP is unreachable). Same token as the email:
+    a link already sent keeps working."""
+    inv = await session.get(Invitation, invitation_id)
+    if inv is None or inv.accepted_at is not None:
+        raise HTTPException(status_code=404, detail="No pending invitation with that id")
+    return InvitationLink(accept_url=_accept_url(inv))
+
+
 @router.delete("/invitations/{invitation_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def revoke_invitation(
     invitation_id: uuid.UUID,
@@ -111,19 +132,23 @@ async def revoke_invitation(
 async def accept_invite(
     payload: AcceptInvite,
     session: AsyncSession = Depends(get_async_session),
+    manager: UserManager = Depends(get_user_manager),
 ) -> dict:
     inv = await session.scalar(
         select(Invitation).where(Invitation.token == payload.token)
     )
     if inv is None or inv.accepted_at is not None:
         raise HTTPException(status_code=400, detail="Invalid or already-used invitation")
-    if len(payload.password) < 8:
-        raise HTTPException(status_code=422, detail="Password too short (min 8)")
+    # Same validator as signup / change / reset (length, email, trivially weak).
+    try:
+        await manager.validate_password(payload.password, SimpleNamespace(email=inv.email))
+    except InvalidPasswordException as exc:
+        raise HTTPException(status_code=422, detail=exc.reason)
     # Guard against a race where the email got registered meanwhile.
     if await session.scalar(select(User).where(User.email == inv.email)):
         raise HTTPException(status_code=409, detail="User already exists")
     session.add(User(
-        email=inv.email, hashed_password=PasswordHelper().hash(payload.password),
+        email=inv.email, hashed_password=manager.password_helper.hash(payload.password),
         role=inv.role, is_active=True, is_superuser=False, is_verified=True,
     ))
     inv.accepted_at = datetime.now(timezone.utc)

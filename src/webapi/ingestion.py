@@ -3,7 +3,7 @@
 Two sources:
 - **upload** — extract a user-provided archive (zip / tar.gz), with path-traversal
   guards (uploads are semi-trusted but we never trust archive member names).
-- **gitlab** — shallow ``git clone`` over HTTPS with the owner's token injected into
+- **gitlab** — full-history ``git clone`` over HTTPS with the owner's token injected into
   the URL. The token is NEVER left on disk or in logs (``origin`` is reset to the clean URL): the ``.vigilo-remote-url``
   marker records the CLEAN url (no credentials), and clone errors are scrubbed.
 """
@@ -11,11 +11,13 @@ from __future__ import annotations
 
 import os
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
+import re
 import zipfile
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 REMOTE_MARKER = ".vigilo-remote-url"
 _ARCHIVE_EXTS = (".zip", ".tar.gz", ".tgz", ".tar")
@@ -27,6 +29,62 @@ def upload_archive_path(uploads_dir: str, repo_id: str) -> str:
 
 def upload_tree_dir(uploads_dir: str, repo_id: str) -> str:
     return os.path.join(uploads_dir, repo_id)
+
+
+NO_UPLOADED_SOURCE = ("this repository has no uploaded source code: upload a .zip or "
+                      ".tar.gz archive (or a folder) to it before starting a scan")
+
+
+def upload_source_path(uploads_dir: str, repo_id: str) -> str | None:
+    """Where an upload repository's source is stored (the archive, else the
+    uncompressed folder), or None when nothing was uploaded."""
+    archive = upload_archive_path(uploads_dir, repo_id)
+    if os.path.isfile(archive):
+        return archive
+    tree = upload_tree_dir(uploads_dir, repo_id)
+    return tree if os.path.isdir(tree) else None
+
+
+def _is_appledouble(name: str) -> bool:
+    """macOS AppleDouble sidecar (``._file``), added by a Mac's tar next to every file."""
+    return name.rstrip("/").rsplit("/", 1)[-1].startswith("._")
+
+
+def archive_kind(path: str) -> str | None:
+    """``"zip"`` or ``"tar"`` (plain, gzip, bzip2 or xz) from the file's CONTENT, not
+    its name: uploads are stored as ``<repo id>.zip`` whatever their format (see
+    :func:`upload_archive_path`), so the extension cannot be trusted."""
+    if zipfile.is_zipfile(path):
+        return "zip"
+    try:
+        if tarfile.is_tarfile(path):
+            return "tar"
+    except (OSError, tarfile.TarError):
+        pass
+    return None
+
+
+_COMMIT_ID = re.compile(r"^[0-9a-f]{40}$")
+
+
+def archive_commit(path: str) -> str:
+    """The commit an uploaded archive was made from, when it says so: GitHub, GitLab
+    and ``git archive`` store it as the zip comment, and in tar archives as the
+    ``comment`` of the pax global header. "" when absent or not a commit id."""
+    try:
+        kind = archive_kind(path)
+        if kind == "zip":
+            with zipfile.ZipFile(path) as zf:
+                value = zf.comment.decode("ascii", "replace").strip()
+        elif kind == "tar":
+            with tarfile.open(path) as tf:
+                tf.next()   # the pax global header is read with the first member
+                value = str(tf.pax_headers.get("comment", "")).strip()
+        else:
+            return ""
+    except (OSError, zipfile.BadZipFile, tarfile.TarError, EOFError):
+        return ""
+    return value if _COMMIT_ID.match(value) else ""
 
 
 def is_archive_name(name: str) -> bool:
@@ -87,18 +145,22 @@ def extract_archive(archive_path: str, dest_dir: str) -> str:
     # Stage on the same filesystem as dest_dir so the flatten step is a rename, not a copy.
     staging_dir = tempfile.mkdtemp(prefix=".extract-", dir=dest_dir)
     try:
-        if archive_path.endswith(".zip"):
+        kind = archive_kind(archive_path)
+        if kind == "zip":
             with zipfile.ZipFile(archive_path) as zf:
                 for member in zf.namelist():
                     if not _is_safe_member(member):
                         raise ValueError(f"unsafe archive member: {member!r}")
-                zf.extractall(staging_dir)
-        elif archive_path.endswith((".tar.gz", ".tgz", ".tar")):
+                zf.extractall(staging_dir, members=[
+                    m for m in zf.namelist() if not _is_appledouble(m)])
+        elif kind == "tar":
             with tarfile.open(archive_path) as tf:
                 # filter='data' (py3.12+) strips absolute paths / traversal / special files.
-                tf.extractall(staging_dir, filter="data")
+                tf.extractall(staging_dir, filter="data", members=[
+                    m for m in tf.getmembers() if not _is_appledouble(m.name)])
         else:
-            raise ValueError(f"unsupported archive type: {archive_path!r}")
+            raise ValueError("not a .zip or .tar(.gz) archive: "
+                             f"{os.path.basename(archive_path)!r}")
         _flatten_extracted(staging_dir, dest_dir)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -119,9 +181,8 @@ def validate_upload(upload_path: str) -> int:
         if count == 0:
             raise ValueError("uploaded folder contains no files")
         return count
-    if upload_path.endswith(".zip"):
-        if not zipfile.is_zipfile(upload_path):
-            raise ValueError("not a valid .zip archive")
+    kind = archive_kind(upload_path)
+    if kind == "zip":
         with zipfile.ZipFile(upload_path) as zf:
             names = zf.namelist()
             for m in names:
@@ -131,7 +192,7 @@ def validate_upload(upload_path: str) -> int:
             if not files:
                 raise ValueError("archive contains no files")
             return len(files)
-    if upload_path.endswith((".tar.gz", ".tgz", ".tar")):
+    if kind == "tar":
         try:
             with tarfile.open(upload_path) as tf:
                 members = [m for m in tf.getmembers() if m.isfile()]
@@ -140,7 +201,7 @@ def validate_upload(upload_path: str) -> int:
         if not members:
             raise ValueError("archive contains no files")
         return len(members)
-    raise ValueError(f"unsupported archive type: {os.path.basename(upload_path)!r}")
+    raise ValueError("not a valid .zip or .tar(.gz) archive")
 
 
 # Only real network git transports are allowed — never file://, ext::, ssh://, etc.
@@ -159,6 +220,130 @@ GIT_PROTOCOL_ENV = {
     "GIT_CONFIG_GLOBAL": "/dev/null",
     "GIT_CONFIG_NOSYSTEM": "1",
 }
+
+
+# ---------------------------------------------------------------------------------
+# SSRF guard for repository hosts. A user-supplied gitlab_url is fetched server-side
+# (git ls-remote / clone), so it must not reach loopback, private, link-local,
+# metadata, multicast or reserved addresses unless the host is explicitly allowlisted
+# (VIGILO_GITLAB_ALLOWED_HOSTS, or the host of the worker's GITLAB_URL). The policy is
+# greybox_web.netguard's classify_ip (shared, not duplicated). The resolved address is
+# pinned into git via http.curloptResolve so DNS cannot change between check and use;
+# redirects are disabled so a 3xx cannot bounce git to an unchecked host.
+# ---------------------------------------------------------------------------------
+_getaddrinfo = socket.getaddrinfo   # indirection so tests can stub DNS
+
+
+def _csv_hosts(value: str) -> set[str]:
+    return {h.strip().lower().rstrip(".") for h in (value or "").split(",") if h.strip()}
+
+
+def _allowed_git_hosts(settings) -> set[str]:
+    hosts = _csv_hosts(settings.gitlab_allowed_hosts)
+    env_url = os.environ.get("GITLAB_URL", "").strip()
+    if env_url:
+        h = (urlparse(env_url if "//" in env_url else "//" + env_url).hostname or "").lower()
+        if h:
+            hosts.add(h.rstrip("."))
+    return hosts
+
+
+def resolve_git_host(gitlab_url: str, settings=None) -> tuple[str, int, list[str]]:
+    """Resolve and vet the host of ``gitlab_url``. Returns ``(host, port, ips)``;
+    raises ValueError if the host (or ANY address it resolves to) is not allowed."""
+    from src.greybox_web.netguard import ip_denial, parse_ip
+    from src.webapi.settings import get_settings
+    settings = settings or get_settings()
+    p = urlparse(gitlab_url)
+    host = (p.hostname or "").lower().rstrip(".")
+    if not host:
+        raise ValueError("repository URL has no host")
+    scheme = (p.scheme or "https").lower()
+    port = p.port or (443 if scheme == "https" else 80)
+    allowlisted = host in _allowed_git_hosts(settings)
+    # Allowlisted hosts may be private (an internal GitLab); the always-denied classes
+    # (metadata, link-local, multicast, reserved, unspecified) are refused regardless.
+    allow_private = allowlisted or bool(settings.repo_allow_private_hosts)
+    literal = parse_ip(host)
+    if literal is not None:
+        ips = [str(literal)]
+    else:
+        try:
+            infos = _getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"cannot resolve repository host {host!r}") from exc
+        ips = sorted({i[4][0] for i in infos})
+        if not ips:
+            raise ValueError(f"cannot resolve repository host {host!r}")
+    for ip in ips:
+        reason = ip_denial(ip, allow_private=allow_private)
+        if reason:
+            raise ValueError(
+                f"repository host {host!r} is not allowed ({reason}); ask an admin to "
+                "add it to VIGILO_GITLAB_ALLOWED_HOSTS if it is your GitLab"
+            )
+    return host, port, ips
+
+
+def _system_ca_file() -> str:
+    import ssl
+    paths = ssl.get_default_verify_paths()
+    for candidate in (paths.cafile, paths.openssl_cafile, "/etc/ssl/certs/ca-certificates.crt"):
+        if candidate and os.path.isfile(candidate):
+            return candidate
+    import certifi
+    return certifi.where()
+
+
+def git_ca_file(extra_ca: str) -> str:
+    """A PEM file holding the system CAs plus ``extra_ca``, for ``http.sslCAInfo``:
+    git then trusts an internal CA without losing the public ones. Rebuilt when
+    either input changes (the name carries their paths, sizes and mtimes)."""
+    import hashlib
+    if not os.path.isfile(extra_ca):
+        raise ValueError(f"VIGILO_GIT_CA_BUNDLE {extra_ca!r} does not exist")
+    system = _system_ca_file()
+    key = hashlib.sha256(repr([(p, os.stat(p).st_size, os.stat(p).st_mtime_ns)
+                               for p in (system, extra_ca)]).encode()).hexdigest()[:16]
+    out = os.path.join(tempfile.gettempdir(), f"vigilo-git-ca-{key}.pem")
+    if not os.path.isfile(out):
+        with open(system, "rb") as fh:
+            data = fh.read().rstrip(b"\n") + b"\n"
+        with open(extra_ca, "rb") as fh:
+            data += fh.read()
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(out), prefix=".vigilo-git-ca-")
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, out)
+    return out
+
+
+def guarded_git_env(gitlab_url: str, settings=None) -> dict:
+    """Environment for a git subprocess against ``gitlab_url``: vets the host, pins
+    the vetted address (no DNS rebinding) and refuses redirects. Also applies the
+    deployment's git CA bundle and proxy bypass for internal repository hosts."""
+    from src.webapi.settings import get_settings
+    settings = settings or get_settings()
+    host, port, ips = resolve_git_host(gitlab_url, settings)
+    env = {**os.environ, **GIT_PROTOCOL_ENV}
+    cfg = [("http.followRedirects", "false")]
+    if parse_ip_literal(host) is None:
+        cfg.append(("http.curloptResolve", f"{host}:{port}:{','.join(ips)}"))
+    if settings.git_ca_bundle:
+        cfg.append(("http.sslCAInfo", git_ca_file(settings.git_ca_bundle)))
+    if host in _csv_hosts(settings.git_no_proxy_hosts):
+        cfg.append(("http.proxy", ""))   # empty: direct, whatever HTTP(S)_PROXY says
+    env["GIT_CONFIG_COUNT"] = str(len(cfg))
+    for i, (k, v) in enumerate(cfg):
+        env[f"GIT_CONFIG_KEY_{i}"] = k
+        env[f"GIT_CONFIG_VALUE_{i}"] = v
+    return env
+
+
+def parse_ip_literal(host: str):
+    from src.greybox_web.netguard import parse_ip
+    return parse_ip(host)
 
 
 def _require_web_scheme(gitlab_url: str) -> str:
@@ -189,9 +374,14 @@ def build_clone_url(gitlab_url: str, token: str) -> str:
         # A token sent over cleartext http can be sniffed or redirected: https only.
         raise ValueError("a repository URL that carries a token must use https://")
     reject_embedded_credentials(gitlab_url)
+    if "://" in token:
+        raise ValueError("the access token looks like a URL: paste the token itself "
+                         "(GitLab/Forgejo: Settings > Access tokens), not a link")
     p = urlparse(gitlab_url)
     host = p.hostname or ""
-    netloc = f"oauth2:{token}@{host}"
+    # Percent-encode: a raw '/', '@', ':', '#' or '?' in the token would end the
+    # credentials early and git would read the rest as the host or port.
+    netloc = f"oauth2:{quote(token, safe='')}@{host}"
     if p.port:
         netloc += f":{p.port}"
     return urlunparse((scheme, netloc, p.path, "", "", ""))
@@ -202,26 +392,32 @@ def validate_gitlab_access(gitlab_url: str, token: str | None, runner=subprocess
     clone, via ``git ls-remote``. Returns the number of refs. Raises RuntimeError on
     failure (token scrubbed from the message)."""
     clone_url = build_clone_url(gitlab_url, token or "")
+    env = guarded_git_env(gitlab_url)   # SSRF guard + DNS pin (raises ValueError)
     result = runner(
         ["git", "ls-remote", "--heads", clone_url],
-        capture_output=True, text=True, timeout=45,
-        env={**os.environ, **GIT_PROTOCOL_ENV},
+        capture_output=True, text=True, timeout=45, env=env,
     )
     if result.returncode != 0:
         detail = (result.stderr or "").replace(clone_url, "<clone-url>")
         if token:
-            detail = detail.replace(token, "<token>")
+            detail = detail.replace(token, "<token>").replace(quote(token, safe=""), "<token>")
         raise RuntimeError(f"git ls-remote failed: {detail.strip()[:300]}")
     return len([ln for ln in (result.stdout or "").splitlines() if ln.strip()])
 
 
-def clone_repo(clone_url: str, dest_dir: str, depth: int = 1, runner=subprocess.run) -> str:
-    """Shallow-clone ``clone_url`` into ``dest_dir``. Never echoes the URL (may
-    contain a token) on failure."""
+def clone_repo(clone_url: str, dest_dir: str, depth: int | None = None,
+               runner=subprocess.run, env: dict | None = None) -> str:
+    """Clone ``clone_url`` into ``dest_dir`` WITH its full history (every branch and
+    tag) unless ``depth`` is given: the scan looks for secrets in old commits too, so
+    a shallow clone would hide exactly what it is meant to find. Never echoes the URL
+    (may contain a token) on failure."""
+    cmd = ["git", "clone"]
+    if depth:
+        cmd += ["--depth", str(depth)]
     result = runner(
-        ["git", "clone", "--depth", str(depth), clone_url, dest_dir],
+        [*cmd, clone_url, dest_dir],
         capture_output=True, text=True,
-        env={**os.environ, **GIT_PROTOCOL_ENV},
+        env=env or {**os.environ, **GIT_PROTOCOL_ENV},
     )
     if result.returncode != 0:
         # Scrub: report stderr but not the token-bearing URL/command.
@@ -272,8 +468,8 @@ def prepare_repo(
     os.makedirs(repo_dir, exist_ok=True)
     if source_type == "upload":
         # upload_path may be an archive file OR a directory (uncompressed upload).
-        if not upload_path:
-            raise ValueError("upload source requires upload_path")
+        if not upload_path or not os.path.exists(upload_path):
+            raise ValueError(NO_UPLOADED_SOURCE)
         if os.path.isdir(upload_path):
             copy_tree(upload_path, repo_dir)
         else:
@@ -282,7 +478,7 @@ def prepare_repo(
         if not gitlab_url:
             raise ValueError("gitlab source requires gitlab_url")
         clone_url = build_clone_url(gitlab_url, token or "")
-        clone_repo(clone_url, repo_dir)
+        clone_repo(clone_url, repo_dir, env=guarded_git_env(gitlab_url))
         try:
             scrub_origin_credentials(repo_dir, gitlab_url)
         except Exception as exc:
